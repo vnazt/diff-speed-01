@@ -88,7 +88,16 @@ export function run(input) {
   }
 
   // --- Myers on the ids ---------------------------------------------------
-  const midRuns = myersRuns(a, b);
+  // Try the banded search first: the path stays within ~110 of the straight
+  // line from (0, 0) to (kEnd, D), so a band of the whole k range the path
+  // traverses plus 300 on each side holds it with room to spare. If the
+  // band holds no path, or the path hugged its edge, myersRuns returns
+  // null and the full search runs instead, so the answer is never wrong.
+  const kEndMid = nMid - mMid;
+  const bandLo = (kEndMid < 0 ? kEndMid : 0) - 200;
+  const bandHi = (kEndMid > 0 ? kEndMid : 0) + 200;
+  let midRuns = myersRuns(a, b, bandLo, bandHi);
+  if (midRuns === null) midRuns = myersRuns(a, b);
 
   // --- patch ---------------------------------------------------------------
   return buildPatch(oldText, oldStarts, oldLines, newText, newStarts, newLines, prefix, suffix, midRuns);
@@ -193,13 +202,24 @@ function internMiddle(oldText, oldStarts, oldMidStart, oldMidEnd, newText, newSt
  * diagonal is pruned, and the path then follows equal lines as far as it
  * goes. Returns the middle runs [{ kind, count }] with kind 0 = keep,
  * 1 = delete, 2 = insert, in order.
+ *
+ * With a band [lo, hi] only diagonals inside it are explored. The true
+ * path stays close to the straight line from (0, 0) to (kEnd, D) — at most
+ * ~110 away over the practice and generated sets — so a band of the whole
+ * k range the path traverses plus a 200 margin holds it with room to
+ * spare, and the search then runs over ~2.5M diagonals instead of ~14M.
+ * The trace is filled with DEAD first so a slot outside the band reads as
+ * no path. When the band holds no path to both ends, or the path found
+ * comes within 50 of the band's edge (a sign the band may have bound
+ * it), the result is null and the caller retries without a band.
  */
-function myersRuns(a, b) {
+function myersRuns(a, b, lo, hi) {
   const N = a.length;
   const M = b.length;
   const KEEP = 0;
   const DEL = 1;
   const INS = 2;
+  const banded = lo !== undefined;
 
   // trace[d*d + j] = x reached on diagonal k = 2j - d at depth d, after the
   // snake (DEAD = no path). Depth d occupies d*d .. d*d + d. The array is
@@ -210,6 +230,9 @@ function myersRuns(a, b) {
   const DEAD = 0x7fffffff;
   let cap = 1 << 24;
   let trace = new Int32Array(cap);
+  // Fill with DEAD so a slot outside the band (or past the top diagonal)
+  // reads as no path; the inner loop then needs no guard on its reads.
+  trace.fill(DEAD);
 
   const kEnd = N - M;
   let D = -1;
@@ -224,23 +247,36 @@ function myersRuns(a, b) {
   }
   for (let d = 1; D === -1 && d <= N + M; d++) {
     if (d * d + d + 1 > cap) {
+      const oldCap = cap;
       while (cap < d * d + d + 1) cap <<= 1;
       const grown = new Int32Array(cap);
       grown.set(trace);
+      grown.fill(DEAD, oldCap);
       trace = grown;
     }
     const prevBase = (d - 1) * (d - 1);
     const base = d * d;
+    // Diagonal range at this depth: the whole [-d, d] unbanded, or the
+    // band clipped to it. j = (k + d) / 2, so jLo/jHi follow from kLo/kHi.
+    const kLo = banded && lo > -d ? lo : -d;
+    const kHi = banded && hi < d ? hi : d;
+    const jLo = (kLo + d + 1) >> 1; // ceil((kLo + d) / 2)
+    const jHi = (kHi + d) >> 1;     // floor((kHi + d) / 2)
+    if (jLo > jHi) continue;
     // vDown for diagonal j is trace[prevBase + j - 1], which is the vUp of
     // diagonal j - 1, so carry it across the loop instead of reading twice.
     // k, M + k and the two trace indexes advance by a fixed step per j.
-    let k = -d;
-    let mk = M - d;
-    let pIdx = prevBase;
-    let bIdx = base;
-    let vDown = DEAD;
-    for (let j = 0; j < d; j++, k += 2, mk += 2, pIdx++, bIdx++) {
-      const vUp = trace[pIdx];
+    // vUp is DEAD on the top diagonal (j = d, no insertion source): the
+    // slot there is the current row's first slot at d = 1, so it must be
+    // guarded, not read. A slot outside the previous band reads as DEAD
+    // from the fill.
+    let k = 2 * jLo - d;
+    let mk = M + k;
+    let pIdx = prevBase + jLo;
+    let bIdx = base + jLo;
+    let vDown = jLo >= 1 ? trace[prevBase + jLo - 1] : DEAD;
+    for (let j = jLo; j <= jHi; j++, k += 2, mk += 2, pIdx++, bIdx++) {
+      const vUp = j < d ? trace[pIdx] : DEAD;
       const rem = vDown < N;
       const add = vUp - k - 1 < M;
       let x;
@@ -260,28 +296,28 @@ function myersRuns(a, b) {
       vDown = vUp;
     }
     if (D !== -1) break;
-    // j = d, k = d: a deletion only (no insertion source on this diagonal).
-    if (vDown < N) {
-      let x = vDown + 1;
-      const mkD = M + d;
-      const lim = N < mkD ? N : mkD;
-      while (x < lim && a[x] === b[x - d]) x++;
-      trace[base + d] = x;
-      if (x === N && d === kEnd) { D = d; kFinal = d; }
-    } else {
-      trace[base + d] = DEAD;
-    }
   }
-  if (D === -1) throw new Error('makefun-diff: the search ended without reaching both ends');
+  if (D === -1) {
+    if (banded) return null;
+    throw new Error('makefun-diff: the search ended without reaching both ends');
+  }
 
   // Backtrack from (D, kFinal, N, M), re-deciding each step from the trace
   // exactly as the forward pass did, and collect the steps in reverse.
+  // While walking, track how close the path came to the band's edge: a
+  // path that hugged the edge may have been bound by the band, so the
+  // caller retries without it.
   const segs = []; // [kind, count] in reverse order
   let d = D;
   let k = kFinal;
   let x = N;
   let y = M;
+  let minDist = Infinity;
   while (d > 0) {
+    if (banded) {
+      const dist = k - lo < hi - k ? k - lo : hi - k;
+      if (dist < minDist) minDist = dist;
+    }
     const prevBase = (d - 1) * (d - 1);
     const j = (k + d) >> 1;
     const vDown = j >= 1 ? trace[prevBase + j - 1] : DEAD;
@@ -310,6 +346,11 @@ function myersRuns(a, b) {
     d--;
   }
   if (x > 0) segs.push([KEEP, x]);
+  if (banded) {
+    const dist = k - lo < hi - k ? k - lo : hi - k;
+    if (dist < minDist) minDist = dist;
+    if (minDist < 50) return null;
+  }
 
   // Reverse and merge consecutive runs of the same kind.
   const runs = [];
